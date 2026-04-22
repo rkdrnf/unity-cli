@@ -1,7 +1,5 @@
 using System;
 using System.IO;
-using System.Security.Cryptography;
-using System.Text;
 using Newtonsoft.Json;
 using UnityEditor;
 using UnityEngine;
@@ -11,14 +9,10 @@ namespace UnityCliConnector
     [InitializeOnLoad]
     public static class Heartbeat
     {
-        static readonly string s_Dir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".unity-cli", "instances");
-
         static double s_LastWrite;
         const double INTERVAL = 0.5;
         static string s_ForcedState;
         static double s_CompileRequestTime;
-        static string s_FilePath;
 
         static Heartbeat()
         {
@@ -56,9 +50,17 @@ namespace UnityCliConnector
             WriteState("compiling");
         }
 
+        public static string CurrentState => s_ForcedState ?? (HttpServer.IsRunning ? GetState() : "stopped");
+
+        public static void MarkStopped()
+        {
+            s_ForcedState = "stopped";
+            Write();
+        }
+
         static void Tick()
         {
-            if (HttpServer.Port == 0) return;
+            if (!HttpServer.IsRunning) return;
 
             var now = EditorApplication.timeSinceStartup;
             if (now - s_LastWrite < INTERVAL) return;
@@ -78,23 +80,12 @@ namespace UnityCliConnector
             Write();
         }
 
-        static string GetFilePath()
-        {
-            if (s_FilePath != null) return s_FilePath;
-            var projectPath = Application.dataPath.Replace("/Assets", "");
-            using var md5 = MD5.Create();
-            var hash = BitConverter.ToString(md5.ComputeHash(Encoding.UTF8.GetBytes(projectPath)))
-                .Replace("-", "").Substring(0, 16).ToLower();
-            s_FilePath = Path.Combine(s_Dir, $"{hash}.json");
-            return s_FilePath;
-        }
-
         static void Write()
         {
             var status = new
             {
                 state = s_ForcedState ?? GetState(),
-                projectPath = Application.dataPath.Replace("/Assets", ""),
+                projectPath = InstancePaths.ProjectPath,
                 port = HttpServer.Port,
                 pid = System.Diagnostics.Process.GetCurrentProcess().Id,
                 unityVersion = Application.unityVersion,
@@ -104,8 +95,8 @@ namespace UnityCliConnector
 
             try
             {
-                Directory.CreateDirectory(s_Dir);
-                File.WriteAllText(GetFilePath(), JsonConvert.SerializeObject(status));
+                Directory.CreateDirectory(InstancePaths.DirectoryPath);
+                File.WriteAllText(InstancePaths.GetStatusFilePath(), JsonConvert.SerializeObject(status));
             }
             catch
             {
@@ -124,8 +115,7 @@ namespace UnityCliConnector
         public static void Cleanup()
         {
             if (HttpServer.Port == 0) return;
-            s_ForcedState = "stopped";
-            Write();
+            MarkStopped();
         }
     }
 }

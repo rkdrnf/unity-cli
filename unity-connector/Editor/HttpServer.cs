@@ -24,10 +24,16 @@ namespace UnityCliConnector
     {
         const int DEFAULT_PORT = 8090;
         const int MAX_PORT_ATTEMPTS = 10;
+        const double AUTO_RESTART_INTERVAL = 1.0;
+        const double FAILURE_LOG_INTERVAL = 5.0;
 
         static HttpListener s_Listener;
         static CancellationTokenSource s_Cts;
         static int s_Port;
+        static bool s_ManuallyStopped;
+        static double s_NextStartAttemptTime;
+        static string s_LastFailureMessage;
+        static double s_LastFailureLogTime;
 
         static readonly ConcurrentQueue<WorkItem> s_Queue = new();
 
@@ -43,45 +49,61 @@ namespace UnityCliConnector
             Start();
             EditorApplication.quitting += Stop;
             AssemblyReloadEvents.beforeAssemblyReload += StopListener;
-            AssemblyReloadEvents.afterAssemblyReload += Start;
+            AssemblyReloadEvents.afterAssemblyReload += OnAfterAssemblyReload;
             EditorApplication.update += ProcessQueue;
         }
 
         public static int Port => s_Port;
+        public static bool IsRunning => s_Listener != null && s_Listener.IsListening;
+
+        public static void ManualStart()
+        {
+            s_ManuallyStopped = false;
+            Start();
+        }
+
+        public static void ManualStop()
+        {
+            s_ManuallyStopped = true;
+            Stop();
+        }
+
+        static void OnAfterAssemblyReload()
+        {
+            s_ManuallyStopped = false;
+            Start();
+        }
 
         static void Start()
         {
-            if (s_Listener != null) return;
+            // Bug fix: also restart if s_Listener exists but is no longer listening (zombie state)
+            if (IsRunning) return;
+            if (s_Listener != null) StopListener();
+
+            var preferredPort = LoadPreferredPort();
+            if (preferredPort.HasValue)
+            {
+                s_Port = preferredPort.Value;
+                if (TryStartOnPort(preferredPort.Value))
+                    return;
+
+                Heartbeat.MarkStopped();
+                ScheduleRetry();
+                LogStartFailure(
+                    $"[UnityCliConnector] Preferred port {preferredPort.Value} is unavailable; waiting to restart on the same port.");
+                return;
+            }
 
             for (var attempt = 0; attempt < MAX_PORT_ATTEMPTS; attempt++)
             {
                 var port = DEFAULT_PORT + attempt;
-                try
-                {
-                    var listener = new HttpListener();
-                    listener.Prefixes.Add($"http://127.0.0.1:{port}/");
-                    listener.Start();
-
-                    s_Listener = listener;
-                    s_Port = port;
-                    s_Cts = new CancellationTokenSource();
-
-                    _ = ListenLoop(s_Cts.Token);
-
-                    Debug.Log($"[UnityCliConnector] HTTP server started on port {port}");
+                if (TryStartOnPort(port))
                     return;
-                }
-                catch (HttpListenerException)
-                {
-                    // Port in use, try next
-                }
-                catch (System.Net.Sockets.SocketException)
-                {
-                    // Windows/Mono throws SocketException instead of HttpListenerException
-                }
             }
 
-            Debug.LogError("[UnityCliConnector] Failed to start HTTP server — no available port");
+            Heartbeat.MarkStopped();
+            ScheduleRetry();
+            LogStartFailure("[UnityCliConnector] Failed to start HTTP server — no available port", true);
         }
 
         static void StopListener()
@@ -108,6 +130,7 @@ namespace UnityCliConnector
         {
             var port = s_Port;
             StopListener();
+            Heartbeat.MarkStopped();
             Debug.Log($"[UnityCliConnector] HTTP server stopped (was port {port})");
         }
 
@@ -119,6 +142,10 @@ namespace UnityCliConnector
 
         static void ProcessQueue()
         {
+            // Watchdog: auto-recover if server died unexpectedly (unless user explicitly stopped it)
+            if (!IsRunning && !s_ManuallyStopped && EditorApplication.timeSinceStartup >= s_NextStartAttemptTime)
+                Start();
+
             while (s_Queue.TryDequeue(out var item))
                 ProcessItem(item);
         }
@@ -138,22 +165,136 @@ namespace UnityCliConnector
 
         static async Task ListenLoop(CancellationToken ct)
         {
-            while (ct.IsCancellationRequested == false && s_Listener?.IsListening == true)
+            try
             {
-                try
+                while (!ct.IsCancellationRequested)
                 {
-                    var context = await s_Listener.GetContextAsync();
-                    _ = HandleRequest(context);
-                }
-                catch (ObjectDisposedException)
-                {
-                    break;
-                }
-                catch (HttpListenerException)
-                {
-                    break;
+                    var listener = s_Listener;
+                    if (listener == null || !listener.IsListening) break;
+
+                    try
+                    {
+                        var context = await listener.GetContextAsync();
+                        _ = HandleRequest(context);
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        break;
+                    }
+                    catch (HttpListenerException)
+                    {
+                        break;
+                    }
                 }
             }
+            catch (Exception ex)
+            {
+                Debug.LogError($"[UnityCliConnector] ListenLoop crashed: {ex.Message}");
+            }
+            finally
+            {
+                // If we exited without an explicit stop, clean up so Start() can recover
+                if (!ct.IsCancellationRequested && s_Listener != null)
+                {
+                    Debug.LogWarning("[UnityCliConnector] ListenLoop exited unexpectedly — cleaning up for auto-recovery");
+                    try { s_Listener.Stop(); s_Listener.Close(); } catch { }
+                    s_Listener = null;
+                    Heartbeat.MarkStopped();
+                }
+            }
+        }
+
+        static bool TryStartOnPort(int port)
+        {
+            try
+            {
+                var listener = new HttpListener();
+                listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+                listener.Start();
+
+                s_Listener = listener;
+                s_Port = port;
+                s_Cts = new CancellationTokenSource();
+                s_NextStartAttemptTime = 0;
+                ClearStartFailure();
+                PersistPreferredPort(port);
+
+                _ = ListenLoop(s_Cts.Token);
+
+                Debug.Log($"[UnityCliConnector] HTTP server started on port {port}");
+                return true;
+            }
+            catch (HttpListenerException)
+            {
+                return false;
+            }
+            catch (System.Net.Sockets.SocketException)
+            {
+                // Windows/Mono throws SocketException instead of HttpListenerException
+                return false;
+            }
+            catch (Exception ex)
+            {
+                ScheduleRetry();
+                LogStartFailure($"[UnityCliConnector] Failed to start HTTP server on port {port}: {ex.Message}", true);
+                return false;
+            }
+        }
+
+        static int? LoadPreferredPort()
+        {
+            try
+            {
+                var path = InstancePaths.GetPortFilePath();
+                if (!File.Exists(path)) return null;
+
+                var raw = File.ReadAllText(path).Trim();
+                if (int.TryParse(raw, out var port) && port > 0)
+                    return port;
+            }
+            catch
+            {
+            }
+
+            return null;
+        }
+
+        static void PersistPreferredPort(int port)
+        {
+            try
+            {
+                Directory.CreateDirectory(InstancePaths.DirectoryPath);
+                File.WriteAllText(InstancePaths.GetPortFilePath(), port.ToString());
+            }
+            catch
+            {
+            }
+        }
+
+        static void ScheduleRetry()
+        {
+            s_NextStartAttemptTime = EditorApplication.timeSinceStartup + AUTO_RESTART_INTERVAL;
+        }
+
+        static void ClearStartFailure()
+        {
+            s_LastFailureMessage = null;
+            s_LastFailureLogTime = 0;
+        }
+
+        static void LogStartFailure(string message, bool error = false)
+        {
+            var now = EditorApplication.timeSinceStartup;
+            if (message == s_LastFailureMessage && now - s_LastFailureLogTime < FAILURE_LOG_INTERVAL)
+                return;
+
+            s_LastFailureMessage = message;
+            s_LastFailureLogTime = now;
+
+            if (error)
+                Debug.LogError(message);
+            else
+                Debug.LogWarning(message);
         }
 
         static async Task HandleRequest(HttpListenerContext context)
