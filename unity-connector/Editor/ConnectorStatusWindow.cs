@@ -1,3 +1,4 @@
+using UnityCliConnector.TestRunner;
 using UnityEditor;
 using UnityEngine;
 
@@ -43,6 +44,28 @@ namespace UnityCliConnector
                 EditorGUILayout.EndHorizontal();
             }
 
+            var pendingCommands = HttpServer.PendingCount;
+            var pendingTests = TestRunnerState.ListPending();
+
+            EditorGUILayout.Space(8);
+            EditorGUILayout.BeginHorizontal();
+            GUILayout.Label("Queued", GUILayout.Width(60));
+            GUILayout.Label(pendingCommands.ToString());
+            EditorGUILayout.EndHorizontal();
+
+            EditorGUILayout.BeginHorizontal();
+            GUILayout.Label("Pending tests", GUILayout.Width(90));
+            GUILayout.Label(pendingTests.Count.ToString());
+            EditorGUILayout.EndHorizontal();
+
+            foreach (var entry in pendingTests)
+            {
+                var detail = string.IsNullOrEmpty(entry.Filter)
+                    ? $"port {entry.Port}"
+                    : $"port {entry.Port} — {entry.Filter}";
+                EditorGUILayout.LabelField("    " + detail);
+            }
+
             EditorGUILayout.Space(8);
             EditorGUILayout.BeginHorizontal();
 
@@ -60,6 +83,16 @@ namespace UnityCliConnector
             {
                 if (GUILayout.Button("Start"))
                     HttpServer.ManualStart();
+            }
+
+            using (new EditorGUI.DisabledScope(pendingCommands == 0 && pendingTests.Count == 0))
+            {
+                if (GUILayout.Button("Purge"))
+                {
+                    var faulted = HttpServer.PurgePending();
+                    var deleted = TestRunnerState.PurgeAllPending();
+                    Debug.Log($"[UnityCliConnector] Purged {faulted} pending command(s), {deleted} pending test file(s)");
+                }
             }
 
             EditorGUILayout.EndHorizontal();

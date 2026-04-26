@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Text;
 using System.Threading;
@@ -36,12 +37,37 @@ namespace UnityCliConnector
         static double s_LastFailureLogTime;
 
         static readonly ConcurrentQueue<WorkItem> s_Queue = new();
+        static readonly ConcurrentDictionary<TaskCompletionSource<object>, byte> s_Pending = new();
 
         struct WorkItem
         {
             public string Command;
             public JObject Parameters;
             public TaskCompletionSource<object> Tcs;
+        }
+
+        public static int PendingCount => s_Pending.Count;
+
+        /// <summary>
+        /// Drains the queue, faults every pending TaskCompletionSource so waiting
+        /// clients return immediately, and resets the dispatch lock so new commands
+        /// can run even if a previous handler is still hung.
+        /// </summary>
+        public static int PurgePending()
+        {
+            while (s_Queue.TryDequeue(out _)) { }
+
+            var snapshot = s_Pending.Keys.ToArray();
+            var purged = 0;
+            foreach (var tcs in snapshot)
+            {
+                if (tcs.TrySetResult(new ErrorResponse("Purged by user")))
+                    purged++;
+            }
+            s_Pending.Clear();
+
+            CommandRouter.ResetLock();
+            return purged;
         }
 
         static HttpServer()
@@ -155,11 +181,15 @@ namespace UnityCliConnector
             try
             {
                 var r = await CommandRouter.Dispatch(item.Command, item.Parameters);
-                item.Tcs.SetResult(r);
+                item.Tcs.TrySetResult(r);
             }
             catch (Exception ex)
             {
-                item.Tcs.SetResult(new ErrorResponse(ex.Message));
+                item.Tcs.TrySetResult(new ErrorResponse(ex.Message));
+            }
+            finally
+            {
+                s_Pending.TryRemove(item.Tcs, out _);
             }
         }
 
@@ -349,6 +379,7 @@ namespace UnityCliConnector
                     else
                     {
                         var tcs = new TaskCompletionSource<object>();
+                        s_Pending.TryAdd(tcs, 0);
                         s_Queue.Enqueue(new WorkItem
                         {
                             Command = command,
