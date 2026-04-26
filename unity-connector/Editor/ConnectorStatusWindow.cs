@@ -1,4 +1,7 @@
-using UnityCliConnector.TestRunner;
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Newtonsoft.Json.Linq;
 using UnityEditor;
 using UnityEngine;
 
@@ -6,6 +9,53 @@ namespace UnityCliConnector
 {
     public class ConnectorStatusWindow : EditorWindow
     {
+        // Mirrors RunTests.StatusDir. TestRunner is in a separate asmdef that depends on
+        // this one, so we can't reference it back here — duplicate the path instead.
+        static readonly string s_StatusDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".unity-cli", "status");
+
+        struct PendingTest
+        {
+            public int Port;
+            public string Filter;
+            public string Path;
+        }
+
+        static List<PendingTest> ListPendingTests()
+        {
+            var result = new List<PendingTest>();
+            try
+            {
+                if (!Directory.Exists(s_StatusDir)) return result;
+                foreach (var file in Directory.GetFiles(s_StatusDir, "test-pending-*.json"))
+                {
+                    try
+                    {
+                        var json = JObject.Parse(File.ReadAllText(file));
+                        result.Add(new PendingTest
+                        {
+                            Port   = json["port"]?.Value<int>() ?? 0,
+                            Filter = json["filter"]?.Value<string>() ?? "",
+                            Path   = file,
+                        });
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+            return result;
+        }
+
+        static int PurgePendingTests(IEnumerable<PendingTest> entries)
+        {
+            var deleted = 0;
+            foreach (var e in entries)
+            {
+                try { File.Delete(e.Path); deleted++; } catch { }
+            }
+            return deleted;
+        }
+
         [MenuItem("Tools/Unity CLI/Server Status")]
         static void Open() => GetWindow<ConnectorStatusWindow>("Unity CLI Server");
 
@@ -45,7 +95,7 @@ namespace UnityCliConnector
             }
 
             var pendingCommands = HttpServer.PendingCount;
-            var pendingTests = TestRunnerState.ListPending();
+            var pendingTests = ListPendingTests();
 
             EditorGUILayout.Space(8);
             EditorGUILayout.BeginHorizontal();
@@ -90,7 +140,7 @@ namespace UnityCliConnector
                 if (GUILayout.Button("Purge"))
                 {
                     var faulted = HttpServer.PurgePending();
-                    var deleted = TestRunnerState.PurgeAllPending();
+                    var deleted = PurgePendingTests(pendingTests);
                     Debug.Log($"[UnityCliConnector] Purged {faulted} pending command(s), {deleted} pending test file(s)");
                 }
             }

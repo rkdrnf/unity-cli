@@ -43,52 +43,6 @@ namespace UnityCliConnector.TestRunner
             catch { }
         }
 
-        public struct PendingEntry
-        {
-            public int Port;
-            public string Filter;
-        }
-
-        public static List<PendingEntry> ListPending()
-        {
-            var result = new List<PendingEntry>();
-            try
-            {
-                if (!Directory.Exists(RunTests.StatusDir)) return result;
-                foreach (var file in Directory.GetFiles(RunTests.StatusDir, "test-pending-*.json"))
-                {
-                    try
-                    {
-                        var json = File.ReadAllText(file);
-                        var pending = JObject.Parse(json);
-                        result.Add(new PendingEntry
-                        {
-                            Port   = pending["port"]?.Value<int>() ?? 0,
-                            Filter = pending["filter"]?.Value<string>() ?? "",
-                        });
-                    }
-                    catch { }
-                }
-            }
-            catch { }
-            return result;
-        }
-
-        public static int PurgeAllPending()
-        {
-            var deleted = 0;
-            try
-            {
-                if (!Directory.Exists(RunTests.StatusDir)) return 0;
-                foreach (var file in Directory.GetFiles(RunTests.StatusDir, "test-pending-*.json"))
-                {
-                    try { File.Delete(file); deleted++; } catch { }
-                }
-            }
-            catch { }
-            return deleted;
-        }
-
         static void OnAfterAssemblyReload()
         {
             try
